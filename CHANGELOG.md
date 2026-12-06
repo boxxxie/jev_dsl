@@ -1,6 +1,20 @@
 # Changelog
 
-All notable changes to `jev_dsl` are documented in this file.
+All notable changes to `system_one_dsl` (formerly `jev_dsl`) are documented in this file.
+
+## [1.0.0] - 2026-12-06
+
+### Breaking Changes
+- **Migrated from `system_one_sdk` to `req_llm` (`~> 1.32`):**
+  - Replaced `:system_one_sdk` / `:typesafe_api_sdk` with `ReqLLM.Evaluation` (`ReqLLM.Evaluation.evaluate/4`), supporting TypeSafe Jev (`"typesafe:jev-latest"`), Google Gemini Decisions (`"google:gemini-decision-1"`), OpenAI Decisions (`"openai:gpt-6-luna"`), OpenRouter Decisions, and Azure Microsoft Decisions.
+  - Restored the `:system_one_dsl` / `SystemOneDSL` namespace (`SystemOneDSL`, `SystemOneDSL.Prepared`, `SystemOneDSL.Runner`, `SystemOneDSL.Cache`, `SystemOneDSL.Cache.ETS`, `SystemOneDSL.Contract`, `SystemOneDSL.Question`, `SystemOneDSL.CUE`, `SystemOneDSL.Error`, `Mix.Tasks.SystemOneDsl.Install`).
+  - Retired legacy `backend:`, `decisions_mode:`, and `auth_mode:` options in favor of standard `ReqLLM` model specs (`:model`), `:evaluate_path`, and `:provider_options`.
+  - Evaluations now return `{:ok, %ReqLLM.Response{object: %{...}}}` (with string-keyed answers).
+
+### Added
+- **Self-Contained `%SystemOneDSL.Prepared{}`:** Compile-time question normalization (`:noul` -> `:boolean` with `"true_description"`/`"false_description"` criteria, `:choice`, ordered-list `:score` rubric criteria) and deterministic SHA-256 `fingerprint` generation without external SDK dependencies.
+- **Model-Aware Cache Identity & Refusal Protection:** `SystemOneDSL.Cache.identity/3` includes the resolved `ReqLLM` model spec to prevent cross-model collisions; `cacheable?/2`, `persistable?/2`, and `resolve_ttl/2` support `%ReqLLM.Response{object: ...}` and skip caching provider refusals (`%{"type" => "refusal"}`).
+- **Strict `ReqLLM.Evaluation` Runner:** Strict `Zoi` option whitelisting/translation (`:timeout`/`:timeout_ms` -> `:receive_timeout`, `:retry` -> `:max_retries`, `:decisions_path` -> `:evaluate_path`, `cached: false` -> case-insensitive `x-ai-cache: bypass` header merge), provider-isolated API key resolution, and bounded concurrent `evaluate_many/4` via `Task.async_stream/3`.
 
 ## [0.1.0] - 2026-10-26
 
