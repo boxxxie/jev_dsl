@@ -1,57 +1,34 @@
 defmodule SystemOneDSL.Runner do
   @moduledoc """
-  Runtime evaluation, batch execution, two-tier (L1 + L2) cache orchestration,
-  and deterministic test stubbing for `SystemOneDSL` contract modules.
-
-  Every module that invokes `use SystemOneDSL` automatically receives `evaluate/3`,
-  `evaluate!/3`, `evaluate_many/3`, `available?/2`, and `cache_key/2` delegated
-  to `SystemOneDSL.Runner`.
+  Runtime evaluation, bounded concurrent batch execution, two-tier (L1 + L2) cache
+  orchestration, and deterministic test stubbing for `SystemOneDSL` contract modules backed by
+  `ReqLLM.Evaluation`.
 
   ## Telemetry Events
 
   `SystemOneDSL.Runner` emits `:telemetry.span/3` events:
-  * `[:system_one_dsl, :evaluate, :start | :stop | :exception]` — Metadata: `%{module: module(), contract: atom() | String.t(), status: :ok | :error}`.
-  * `[:system_one_dsl, :evaluate_many, :start | :stop | :exception]` — Metadata: `%{module: module(), contract: atom() | String.t(), count: non_neg_integer()}`.
+  * `[:system_one_dsl, :evaluate, :start | :stop | :exception]`
+  * `[:system_one_dsl, :evaluate_many, :start | :stop | :exception]`
   """
 
-  alias SystemOneDSL.{Cache, Error}
-  alias SystemOneSDK.Providers.GeminiDecisions
+  alias SystemOneDSL.{Cache, Error, Prepared}
 
-  @client_sdk_options [
+  @default_model "typesafe:jev-latest"
+  @default_max_concurrency 10
+  @default_task_timeout 35_000
+
+  @req_llm_eval_opts [
+    :api_key,
     :base_url,
-    :model,
-    :timeout,
-    :timeout_ms,
-    :retry,
-    :headers,
-    :provider,
-    :provider_opts,
-    :response_contract,
-    :max_request_bytes,
-    :runtime_requirements,
-    :transport,
-    :transport_opts
-  ]
-
-  @eval_sdk_options [
-    :model,
-    :timeout,
-    :timeout_ms,
-    :retry,
-    :extra_body,
-    :extra_headers,
-    :probability_tolerance,
-    :telemetry_metadata,
-    :cancellation,
-    :response_contract,
-    :max_request_bytes
-  ]
-
-  @batch_sdk_options [
-    :max_concurrency,
-    :max_pending,
-    :task_timeout_ms,
-    :attempt_timeout_ms
+    :evaluate_path,
+    :receive_timeout,
+    :total_timeout,
+    :max_retries,
+    :answer_validation,
+    :provider_options,
+    :req_http_options,
+    :fixture,
+    :telemetry
   ]
 
   @doc """
@@ -60,58 +37,30 @@ defmodule SystemOneDSL.Runner do
   """
   @spec cache_key(module(), atom() | String.t(), term(), keyword()) :: String.t()
   def cache_key(contract_mod, contract_key, state, opts \\ []) do
-    merged = merge_module_opts!(contract_mod, opts)
+    merged = merge_module_opts(contract_mod, opts)
     Cache.key(state, contract_mod.prepared(contract_key), merged)
   end
 
   @doc """
   Returns `true` if the contract module can execute evaluations — either via an injected
-  1-arity test function (`:eval_fn` or `:eval_fn_key`), an explicit `%SystemOneSDK.Client{}` (`:client`),
-  a configured API key (or `:gemini_decisions` keyless auth), or an enabled Tier-2 cache (`:tier2_cache`).
+  1-arity test function (`:eval_fn` or `:eval_fn_key`), a configured API key, a test plug
+  in `:req_http_options`, or an enabled Tier-2 cache (`:tier2_cache`).
   """
   @spec available?(module(), keyword(), atom()) :: boolean()
   def available?(contract_mod, opts \\ [], eval_fn_key \\ :eval_fn) do
-    case merge_module_opts(contract_mod, opts) do
-      {:ok, merged} -> merged_available?(merged, eval_fn_key)
-      {:error, _} -> false
-    end
-  end
+    merged = merge_module_opts(contract_mod, opts)
 
-  defp merged_available?(merged, eval_fn_key) do
     has_eval_fn?(merged, eval_fn_key) or
-      has_client?(merged) or
-      can_build_provider_client?(merged) or
+      has_api_key?(merged) or
+      has_http_plug?(merged) or
       (Keyword.get(merged, :use_tier2_cache, true) and has_tier2_cache?(merged))
-  end
-
-  defp has_eval_fn?(merged, eval_fn_key) do
-    configured_key = Keyword.get(merged, :eval_fn_key, :eval_fn)
-
-    Enum.any?([eval_fn_key, configured_key, :eval_fn, :jev_eval_fn], fn key ->
-      is_atom(key) and not is_nil(key) and is_function(Keyword.get(merged, key), 1)
-    end)
   end
 
   @doc """
   Evaluates a single `state` map against `contract_key` defined in `contract_mod`.
-
-  ## Options
-
-    * `:cache?` - Enables L1/L2 caching (default: `true`).
-    * `:cache` - L1 cache module implementing `SystemOneDSL.Cache` (default: module's configured `:cache` or `SystemOneDSL.Cache.ETS`).
-    * `:tier2_cache` - Optional L2 durable cache module implementing `SystemOneDSL.Cache`.
-    * `:use_tier2_cache` - Allows serving L2 cache hits even when API credentials are unset (default: `true`).
-    * `:persist_tier2` - Persists new live evaluations and backfills L1 hits into L2 (default: `true`).
-    * `:cache_only` - When `true`, resolves only from L1/L2 caches without making live network calls, returning `{:error, :cache_miss}` on misses.
-    * `:eval_fn` - A 1-arity mock function `fn state -> {:ok, resp} end` for deterministic unit testing.
-    * `:eval_fn_key` - Custom option key holding a 1-arity mock function (default: `:eval_fn`).
-    * `:eval_fn_state` - Custom state map passed to the mock `eval_fn` when test assertions inspect extra fields.
-    * `:client` - Pre-configured `%SystemOneSDK.Client{}` (including `SystemOneSDK.Test.client()`).
-    * `:typesafe_api_key` / `:gemini_api_key` / `:api_key` - Explicit API key override.
-    * `:base_url` / `:model` / `:timeout` / `:timeout_ms` / `:retry` - Forwarded to `SystemOneSDK`.
   """
   @spec evaluate(module(), atom() | String.t(), map(), keyword()) ::
-          {:ok, SystemOneSDK.SystemOneResponse.t() | map()} | {:error, term()}
+          {:ok, ReqLLM.Response.t() | map()} | {:error, term()}
   def evaluate(contract_mod, contract_key, state, opts \\ []) when is_map(state) do
     meta = %{module: contract_mod, contract: contract_key}
 
@@ -123,10 +72,10 @@ defmodule SystemOneDSL.Runner do
   end
 
   @doc """
-  Evaluates a single `state` map against `contract_key` or raises `SystemOneDSL.Error` / `SystemOneSDK.Error`.
+  Evaluates a single `state` map against `contract_key` or raises `SystemOneDSL.Error`.
   """
   @spec evaluate!(module(), atom() | String.t(), map(), keyword()) ::
-          SystemOneSDK.SystemOneResponse.t() | map()
+          ReqLLM.Response.t() | map()
   def evaluate!(contract_mod, contract_key, state, opts \\ []) when is_map(state) do
     case evaluate(contract_mod, contract_key, state, opts) do
       {:ok, response} -> response
@@ -134,55 +83,13 @@ defmodule SystemOneDSL.Runner do
     end
   end
 
-  defp do_evaluate(contract_mod, contract_key, state, opts) do
-    if valid_contract?(contract_mod, contract_key) do
-      case merge_module_opts(contract_mod, opts) do
-        {:ok, merged} ->
-          run_single_evaluate(contract_mod, contract_key, state, merged)
-
-        {:error, _} = err ->
-          err
-      end
-    else
-      {:error, {:unknown_contract, contract_key}}
-    end
-  rescue
-    err in [Error, SystemOneSDK.Error] ->
-      {:error, err}
-
-    err ->
-      {:error,
-       %Error{
-         type: :evaluation_failed,
-         contract: contract_key,
-         message: Exception.message(err),
-         details: err
-       }}
-  end
-
-  defp run_single_evaluate(contract_mod, contract_key, state, merged) do
-    eval_fn = resolve_eval_fn(merged)
-
-    cond do
-      is_function(eval_fn, 1) ->
-        eval_state = Keyword.get(merged, :eval_fn_state, state)
-        eval_fn.(eval_state)
-
-      can_run_or_tier2?(merged) ->
-        dispatch_single(contract_mod, contract_key, state, merged)
-
-      true ->
-        {:error, :no_api_key}
-    end
-  end
-
   @doc """
-  Evaluates a list of `states` concurrently against `contract_key` using `SystemOneSDK.evaluate_many/4`.
-  Resolves L1 and L2 cache hits first and only dispatches uncached misses over the network,
-  returning results in the exact order of `states`.
+  Evaluates a list of `states` concurrently against `contract_key` using bounded
+  `Task.async_stream/3` (`:max_concurrency` default `10`, `ordered: true`).
+  Resolves L1 and L2 cache hits first and only dispatches uncached misses over the network.
   """
   @spec evaluate_many(module(), atom() | String.t(), [map()], keyword()) ::
-          [{:ok, SystemOneSDK.SystemOneResponse.t() | map()} | {:error, term()}]
+          [{:ok, ReqLLM.Response.t() | map()} | {:error, term()}]
   def evaluate_many(contract_mod, contract_key, states, opts \\ [])
   def evaluate_many(_contract_mod, _contract_key, [], _opts), do: []
 
@@ -195,45 +102,19 @@ defmodule SystemOneDSL.Runner do
     end)
   end
 
-  defp do_evaluate_many(contract_mod, contract_key, states, opts) do
-    with true <- valid_contract?(contract_mod, contract_key),
-         {:ok, merged} <- merge_module_opts(contract_mod, opts) do
-      run_evaluate_many(contract_mod, contract_key, states, merged)
-    else
-      false ->
-        Enum.map(states, fn _ -> {:error, {:unknown_contract, contract_key}} end)
-
-      {:error, _} = err ->
-        Enum.map(states, fn _ -> err end)
-    end
-  rescue
-    err in [Error, SystemOneSDK.Error] ->
-      Enum.map(states, fn _ -> {:error, err} end)
-
-    err ->
-      wrapped = %Error{
-        type: :evaluation_failed,
-        contract: contract_key,
-        message: Exception.message(err),
-        details: err
-      }
-
-      Enum.map(states, fn _ -> {:error, wrapped} end)
-  end
-
-  defp run_evaluate_many(contract_mod, contract_key, states, merged) do
-    eval_fn = resolve_eval_fn(merged)
-
-    cond do
-      is_function(eval_fn, 1) ->
-        Enum.map(states, eval_fn)
-
-      can_run_or_tier2?(merged) ->
-        dispatch_many(contract_mod, contract_key, states, merged)
-
-      true ->
-        Enum.map(states, fn _ -> {:error, :no_api_key} end)
-    end
+  @doc """
+  Builds the strict `ReqLLM.Evaluation` keyword option list from `SystemOneDSL` merged options.
+  """
+  @spec build_req_llm_options(keyword()) :: keyword()
+  def build_req_llm_options(opts) when is_list(opts) do
+    opts
+    |> translate_timeout_opt()
+    |> translate_retry_opt()
+    |> translate_evaluate_path_opt()
+    |> maybe_attach_cache_bypass_header()
+    |> maybe_attach_resolved_api_key()
+    |> Keyword.take(@req_llm_eval_opts)
+    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
   end
 
   @doc """
@@ -242,24 +123,86 @@ defmodule SystemOneDSL.Runner do
   @spec api_key(keyword()) :: String.t()
   def api_key(opts \\ []) do
     otp_app = Keyword.get(opts, :otp_app)
+    provider = provider_for_model(resolve_model(opts))
+
+    {opt_keys, app_fallbacks, env_keys} = provider_key_sources(provider, otp_app)
 
     raw =
-      case Keyword.get(opts, :backend, :system_one) do
-        :gemini_decisions ->
-          gemini_api_key(opts, otp_app)
-
-        backend when backend in [:system_one, nil] ->
-          system_one_api_key(opts, otp_app)
-
-        other ->
-          raise Error.invalid_options(
-                  "Invalid :backend #{inspect(other)}. Expected :system_one or :gemini_decisions.",
-                  %{backend: other}
-                )
-      end
+      resolve_key_candidates(
+        opts,
+        opt_keys,
+        app_fallbacks ++ Enum.map(env_keys, fn env -> fn -> System.get_env(env) end end)
+      )
 
     resolve_secret(raw) || ""
   end
+
+  defp provider_for_model(model) do
+    spec =
+      case model do
+        bin when is_binary(bin) -> bin
+        {provider, _id} -> "#{provider}:"
+        {provider, _id, _opts} -> "#{provider}:"
+        _ -> @default_model
+      end
+
+    case String.split(spec, ":", parts: 2) do
+      [provider, _] -> provider
+      _ -> "typesafe"
+    end
+  end
+
+  defp provider_key_sources("typesafe", otp_app) do
+    {
+      [:api_key, :typesafe_api_key],
+      [
+        fn -> otp_app && Application.get_env(otp_app, :typesafe_api_key) end,
+        fn -> otp_app && Application.get_env(otp_app, :api_key) end,
+        fn -> Application.get_env(:req_llm, :typesafe_api_key) end,
+        fn -> Application.get_env(:system_one_dsl, :typesafe_api_key) end,
+        fn -> Application.get_env(:system_one_dsl, :api_key) end
+      ],
+      ["TYPESAFE_API_KEY"]
+    }
+  end
+
+  defp provider_key_sources("google", otp_app) do
+    {
+      [:api_key, :gemini_api_key],
+      [
+        fn -> otp_app && Application.get_env(otp_app, :gemini_api_key) end,
+        fn -> Application.get_env(:req_llm, :google_api_key) end,
+        fn -> Application.get_env(:system_one_dsl, :gemini_api_key) end
+      ],
+      ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+    }
+  end
+
+  defp provider_key_sources("openai", _otp_app) do
+    {
+      [:api_key],
+      [fn -> Application.get_env(:req_llm, :openai_api_key) end],
+      ["OPENAI_API_KEY"]
+    }
+  end
+
+  defp provider_key_sources("openrouter", _otp_app) do
+    {
+      [:api_key],
+      [fn -> Application.get_env(:req_llm, :openrouter_api_key) end],
+      ["OPENROUTER_API_KEY"]
+    }
+  end
+
+  defp provider_key_sources(_other, _otp_app) do
+    {[:api_key], [], []}
+  end
+
+  @doc """
+  Returns `true` if a non-empty API key is available.
+  """
+  @spec has_api_key?(keyword()) :: boolean()
+  def has_api_key?(opts \\ []), do: api_key(opts) != ""
 
   @doc false
   def resolve_secret(atom) when is_atom(atom), do: nil
@@ -287,396 +230,67 @@ defmodule SystemOneDSL.Runner do
     end
   end
 
-  defp gemini_api_key(opts, otp_app) do
-    decisions_mode =
-      case Keyword.get(opts, :decisions_mode) do
-        nil ->
-          :unified
-
-        mode when mode in [:unified, :native] ->
-          mode
-
-        other ->
-          raise Error.invalid_options(
-                  "Invalid :decisions_mode #{inspect(other)}. Expected :unified or :native.",
-                  %{decisions_mode: other}
-                )
-      end
-
-    base_url =
-      resolve_gemini_base_url(
-        Keyword.put_new(opts, :otp_app, otp_app),
-        decisions_mode
-      )
-
-    env_fallbacks =
-      if decisions_mode == :native and (is_nil(base_url) or google_decisions_host?(base_url)) do
-        [
-          fn -> System.get_env("GEMINI_API_KEY") end,
-          fn -> System.get_env("LITELLM_API_KEY") end,
-          fn -> System.get_env("LITELLM_MASTER_KEY") end
-        ]
-      else
-        [
-          fn -> System.get_env("LITELLM_API_KEY") end,
-          fn -> System.get_env("LITELLM_MASTER_KEY") end,
-          fn -> System.get_env("GEMINI_API_KEY") end
-        ]
-      end
-
-    resolve_key_candidates(
-      opts,
-      [:gemini_api_key, :api_key],
-      [
-        fn -> otp_app && Application.get_env(otp_app, :gemini_api_key) end,
-        fn -> otp_app && Application.get_env(otp_app, :api_key) end,
-        fn -> Application.get_env(:system_one_dsl, :gemini_api_key) end,
-        fn -> Application.get_env(:system_one_dsl, :api_key) end
-      ] ++ env_fallbacks
-    )
-  end
-
-  defp google_decisions_host?(base_url) do
-    case URI.parse(to_string(base_url)).host do
-      host when is_binary(host) ->
-        String.downcase(host) == "generativelanguage.googleapis.com"
-
-      _ ->
-        false
+  defp do_evaluate(contract_mod, contract_key, state, opts) do
+    if valid_contract?(contract_mod, contract_key) do
+      merged = merge_module_opts(contract_mod, opts)
+      run_single_evaluate(contract_mod, contract_key, state, merged)
+    else
+      {:error, {:unknown_contract, contract_key}}
     end
+  rescue
+    err in [Error] ->
+      {:error, err}
+
+    err ->
+      {:error, Error.from_reason(err, contract_key)}
   end
 
-  defp system_one_api_key(opts, otp_app) do
-    resolve_key_candidates(
-      opts,
-      [:typesafe_api_key, :api_key],
-      [
-        fn -> otp_app && Application.get_env(otp_app, :typesafe_api_key) end,
-        fn -> Application.get_env(:system_one_sdk, :api_key) end,
-        fn -> Application.get_env(:typesafe_api_sdk, :api_key) end,
-        fn -> System.get_env("TYPESAFE_API_KEY") end
-      ]
-    )
-  end
-
-  defp resolve_key_candidates(opts, opt_keys, fallback_funs) do
-    opt_val = Enum.find_value(opt_keys, &non_blank_secret(Keyword.get(opts, &1)))
+  defp run_single_evaluate(contract_mod, contract_key, state, merged) do
+    eval_fn = resolve_eval_fn(merged)
 
     cond do
-      is_binary(opt_val) ->
-        opt_val
+      is_function(eval_fn, 1) ->
+        eval_state = Keyword.get(merged, :eval_fn_state, state)
+        eval_fn.(eval_state)
 
-      explicit_blank_opt?(opts, opt_keys) ->
-        ""
+      can_run_or_tier2?(merged) ->
+        dispatch_single(contract_mod, contract_key, state, merged)
 
       true ->
-        Enum.find_value(fallback_funs, fn fun -> non_blank_secret(fun.()) end)
+        {:error, :no_api_key}
     end
   end
 
-  defp explicit_blank_opt?(opts, keys) do
-    Enum.any?(keys, fn key ->
-      case Keyword.fetch(opts, key) do
-        {:ok, false} -> true
-        {:ok, bin} when is_binary(bin) -> String.trim(bin) == ""
-        _ -> false
-      end
-    end)
-  end
-
-  defp non_blank_secret(raw) do
-    case resolve_secret(raw) do
-      val when is_binary(val) and val != "" -> val
-      _ -> nil
-    end
-  end
-
-  @doc """
-  Returns `true` if a non-empty API key is available.
-  """
-  @spec has_api_key?(keyword()) :: boolean()
-  def has_api_key?(opts \\ []), do: api_key(opts) != ""
-
-  defp valid_contract?(contract_mod, contract_key) do
-    Code.ensure_loaded(contract_mod)
-
-    if function_exported?(contract_mod, :has_contract?, 1) do
-      contract_mod.has_contract?(contract_key)
+  defp do_evaluate_many(contract_mod, contract_key, states, opts) do
+    if valid_contract?(contract_mod, contract_key) do
+      merged = merge_module_opts(contract_mod, opts)
+      run_evaluate_many(contract_mod, contract_key, states, merged)
     else
-      true
+      Enum.map(states, fn _ -> {:error, {:unknown_contract, contract_key}} end)
+    end
+  rescue
+    err in [Error] ->
+      Enum.map(states, fn _ -> {:error, err} end)
+
+    err ->
+      wrapped = Error.from_reason(err, contract_key)
+      Enum.map(states, fn _ -> {:error, wrapped} end)
+  end
+
+  defp run_evaluate_many(contract_mod, contract_key, states, merged) do
+    eval_fn = resolve_eval_fn(merged)
+
+    cond do
+      is_function(eval_fn, 1) ->
+        Enum.map(states, eval_fn)
+
+      can_run_or_tier2?(merged) ->
+        dispatch_many(contract_mod, contract_key, states, merged)
+
+      true ->
+        Enum.map(states, fn _ -> {:error, :no_api_key} end)
     end
   end
-
-  defp resolve_eval_fn(opts) do
-    eval_fn_key = Keyword.get(opts, :eval_fn_key, :eval_fn)
-
-    Keyword.get(opts, eval_fn_key) || Keyword.get(opts, :eval_fn) ||
-      Keyword.get(opts, :jev_eval_fn)
-  end
-
-  defp merge_module_opts!(contract_mod, opts) do
-    case merge_module_opts(contract_mod, opts) do
-      {:ok, merged} -> merged
-      {:error, %Error{} = err} -> raise err
-    end
-  end
-
-  defp merge_module_opts(contract_mod, opts) do
-    Code.ensure_loaded(contract_mod)
-
-    base_opts =
-      if function_exported?(contract_mod, :__system_one_dsl_opts__, 0) do
-        contract_mod.__system_one_dsl_opts__()
-      else
-        []
-      end
-
-    otp_app = Keyword.get(opts, :otp_app) || Keyword.get(base_opts, :otp_app)
-
-    app_mod_opts =
-      case otp_app && Application.get_env(otp_app, contract_mod) do
-        kw when is_list(kw) -> kw
-        _ -> []
-      end
-
-    module_opts = merge_opts_layer(base_opts, app_mod_opts)
-    raw_merged = merge_opts_layer(module_opts, opts)
-
-    with :ok <- validate_runtime_opts(raw_merged) do
-      {:ok, normalize_client_backend(raw_merged, opts)}
-    end
-  end
-
-  defp merge_opts_layer(lower_opts, higher_opts) do
-    lower_opts
-    |> maybe_drop_shadowed_api_keys(higher_opts)
-    |> Keyword.merge(higher_opts)
-  end
-
-  defp maybe_drop_shadowed_api_keys(lower_opts, higher_opts) do
-    has_override? = fn key ->
-      non_blank_secret(Keyword.get(higher_opts, key)) != nil or
-        explicit_blank_opt?(higher_opts, [key])
-    end
-
-    lower_opts
-    |> then(fn kw ->
-      if has_override?.(:api_key) do
-        Keyword.drop(kw, [:typesafe_api_key, :gemini_api_key])
-      else
-        kw
-      end
-    end)
-    |> then(fn kw ->
-      if has_override?.(:typesafe_api_key) or has_override?.(:gemini_api_key) do
-        Keyword.delete(kw, :api_key)
-      else
-        kw
-      end
-    end)
-  end
-
-  defp validate_runtime_opts(opts) do
-    with :ok <- validate_backend_opt(opts) do
-      case GeminiDecisions.validate_provider_opts(opts) do
-        :ok ->
-          :ok
-
-        {:error, %SystemOneSDK.Error{message: msg, details: details}} ->
-          {:error, Error.invalid_options(msg, details)}
-      end
-    end
-  end
-
-  defp validate_backend_opt(opts) do
-    case Keyword.get(opts, :backend) do
-      val when val in [nil, :system_one, :gemini_decisions] ->
-        :ok
-
-      other ->
-        {:error,
-         Error.invalid_options(
-           "Invalid :backend #{inspect(other)}. Expected :system_one or :gemini_decisions.",
-           %{backend: other}
-         )}
-    end
-  end
-
-  defp normalize_client_backend(merged, opts) do
-    case Keyword.get(merged, :client) do
-      %SystemOneSDK.Client{
-        provider: GeminiDecisions,
-        provider_client: %GeminiDecisions.Client{} = pclient
-      } = client ->
-        model = Keyword.get(opts, :model) || client.default_model || pclient.default_model
-
-        merged
-        |> Keyword.put(:backend, :gemini_decisions)
-        |> Keyword.put(:decisions_mode, pclient.decisions_mode)
-        |> Keyword.put(:model, model)
-
-      %SystemOneSDK.Client{} ->
-        Keyword.put(merged, :backend, :system_one)
-
-      _ ->
-        merged
-    end
-  end
-
-  defp can_run_or_tier2?(opts) do
-    use_tier2? = Keyword.get(opts, :use_tier2_cache, true)
-    cache_only? = Keyword.get(opts, :cache_only, false)
-
-    has_client?(opts) or has_auth_for_provider?(opts) or cache_only? or
-      (use_tier2? and has_tier2_cache?(opts))
-  end
-
-  defp can_build_provider_client?(opts) do
-    has_auth_for_provider?(opts) and has_provider_base_url?(opts)
-  end
-
-  defp has_auth_for_provider?(opts) do
-    has_api_key?(opts) or keyless_gemini_decisions?(opts)
-  end
-
-  defp has_provider_base_url?(opts) do
-    case Keyword.get(opts, :backend, :system_one) do
-      :gemini_decisions ->
-        decisions_mode = Keyword.get(opts, :decisions_mode) || :unified
-        base_url = resolve_gemini_base_url(opts, decisions_mode)
-        is_binary(base_url) and String.trim(base_url) != ""
-
-      backend when backend in [:system_one, nil] ->
-        true
-
-      _ ->
-        false
-    end
-  end
-
-  defp keyless_gemini_decisions?(opts) do
-    Keyword.get(opts, :backend) == :gemini_decisions and
-      (Keyword.get(opts, :auth_mode) == :none or
-         has_non_empty_headers?(Keyword.get(opts, :extra_headers)) or
-         has_non_empty_headers?(Keyword.get(opts, :headers)))
-  end
-
-  defp has_non_empty_headers?(headers) when is_map(headers), do: map_size(headers) > 0
-  defp has_non_empty_headers?(headers) when is_list(headers), do: headers != []
-  defp has_non_empty_headers?(_), do: false
-
-  defp has_client?(opts) do
-    match?(%SystemOneSDK.Client{}, Keyword.get(opts, :client))
-  end
-
-  defp has_tier2_cache?(opts) do
-    normalize_cache_adapter(Keyword.get(opts, :tier2_cache)) != nil
-  end
-
-  defp normalize_cache_adapter(mod) when is_atom(mod) and not is_boolean(mod), do: mod
-  defp normalize_cache_adapter(_), do: nil
-
-  defp build_optional_client(opts) do
-    cache_only? = Keyword.get(opts, :cache_only, false)
-
-    case Keyword.get(opts, :client) do
-      %SystemOneSDK.Client{} = client when not cache_only? ->
-        {:ok, client}
-
-      _ ->
-        if not cache_only? and has_auth_for_provider?(opts) do
-          build_provider_client(opts)
-        else
-          {:ok, nil}
-        end
-    end
-  end
-
-  defp build_provider_client(opts) do
-    with :ok <- validate_runtime_opts(opts) do
-      case Keyword.get(opts, :backend, :system_one) do
-        :gemini_decisions -> build_gemini_provider_client(opts)
-        backend when backend in [:system_one, nil] -> build_system_one_provider_client(opts)
-      end
-    end
-  end
-
-  defp build_gemini_provider_client(opts) do
-    decisions_mode = Keyword.get(opts, :decisions_mode) || :unified
-    base_url = resolve_gemini_base_url(opts, decisions_mode)
-
-    if is_binary(base_url) and String.trim(base_url) != "" do
-      provider_opts =
-        opts
-        |> Keyword.take(
-          @client_sdk_options ++ [:decisions_mode, :auth_mode, :decisions_path, :otp_app]
-        )
-        |> Keyword.put(:base_url, base_url)
-        |> Keyword.put(:api_key, api_key(opts))
-
-      {:ok,
-       SystemOneSDK.new_client(
-         provider: GeminiDecisions,
-         provider_opts: provider_opts
-       )}
-    else
-      {:error,
-       %Error{
-         type: :invalid_request,
-         message:
-           "Missing :base_url for :gemini_decisions in #{inspect(decisions_mode)} mode. " <>
-             "Pass :base_url, configure :litellm_base_url/:base_url, or set LITELLM_BASE_URL.",
-         details: %{decisions_mode: decisions_mode}
-       }}
-    end
-  end
-
-  defp build_system_one_provider_client(opts) do
-    client_opts =
-      opts
-      |> Keyword.take(@client_sdk_options)
-      |> Keyword.put(:api_key, api_key(opts))
-
-    {:ok, SystemOneSDK.new_client(client_opts)}
-  end
-
-  defp resolve_gemini_base_url(opts, decisions_mode) do
-    explicit = resolve_secret(Keyword.get(opts, :base_url))
-
-    if is_binary(explicit) and String.trim(explicit) != "" do
-      explicit
-    else
-      otp_app_base_url(Keyword.get(opts, :otp_app), decisions_mode) ||
-        dsl_app_base_url(decisions_mode) ||
-        GeminiDecisions.resolve_base_url(opts, decisions_mode)
-    end
-  end
-
-  defp otp_app_base_url(nil, _mode), do: nil
-
-  defp otp_app_base_url(otp_app, :native) do
-    non_blank_secret(Application.get_env(otp_app, :gemini_decisions_base_url)) ||
-      non_blank_secret(Application.get_env(otp_app, :base_url))
-  end
-
-  defp otp_app_base_url(otp_app, :unified) do
-    non_blank_secret(Application.get_env(otp_app, :litellm_base_url)) ||
-      non_blank_secret(Application.get_env(otp_app, :base_url))
-  end
-
-  defp otp_app_base_url(_otp_app, _mode), do: nil
-
-  defp dsl_app_base_url(:native) do
-    non_blank_secret(Application.get_env(:system_one_dsl, :gemini_decisions_base_url)) ||
-      non_blank_secret(Application.get_env(:system_one_dsl, :base_url))
-  end
-
-  defp dsl_app_base_url(:unified) do
-    non_blank_secret(Application.get_env(:system_one_dsl, :litellm_base_url)) ||
-      non_blank_secret(Application.get_env(:system_one_dsl, :base_url))
-  end
-
-  defp dsl_app_base_url(_), do: nil
 
   defp dispatch_single(contract_mod, contract_key, state, opts) do
     prep = contract_mod.prepared(contract_key)
@@ -684,25 +298,22 @@ defmodule SystemOneDSL.Runner do
     if Keyword.get(opts, :cache?, true) do
       evaluate_single_cached(contract_key, state, prep, opts)
     else
-      case build_optional_client(opts) do
-        {:ok, client} -> evaluate_single_uncached(client, state, prep, opts)
-        {:error, _} = err -> err
-      end
+      evaluate_single_uncached(state, prep, opts)
     end
   end
 
-  defp evaluate_single_uncached(nil, _state, _prep, opts), do: missing_client_error(opts)
+  defp evaluate_single_uncached(state, %Prepared{questions: questions}, opts) do
+    cond do
+      Keyword.get(opts, :cache_only, false) ->
+        {:error, :cache_miss}
 
-  defp evaluate_single_uncached(client, state, prep, opts) do
-    sdk_opts = Keyword.take(opts, @eval_sdk_options)
-    SystemOneSDK.evaluate(client, state, prep, sdk_opts)
-  end
+      not can_call_network?(opts) ->
+        {:error, :no_api_key}
 
-  defp missing_client_error(opts) do
-    if Keyword.get(opts, :cache_only, false) do
-      {:error, :cache_miss}
-    else
-      {:error, :no_api_key}
+      true ->
+        model = resolve_model(opts)
+        req_opts = build_req_llm_options(opts)
+        ReqLLM.Evaluation.evaluate(model, state, questions, req_opts)
     end
   end
 
@@ -718,6 +329,142 @@ defmodule SystemOneDSL.Runner do
       :miss ->
         resolve_l1_miss(ctx, hash_key, state, prep)
     end
+  end
+
+  defp resolve_l1_miss(ctx, hash_key, state, prep) do
+    case ctx.use_l2? && Cache.adapter_get(ctx.l2, hash_key, ctx.l2_opts) do
+      {:ok, l2_result} ->
+        Cache.adapter_put(ctx.l1, hash_key, l2_result, ctx.l1_opts)
+        l2_result
+
+      _ ->
+        evaluate_live_and_persist(ctx, hash_key, state, prep)
+    end
+  end
+
+  defp evaluate_live_and_persist(ctx, hash_key, state, prep) do
+    result = evaluate_single_uncached(state, prep, ctx.opts)
+
+    if match?({:ok, _}, result) do
+      Cache.adapter_put(ctx.l1, hash_key, result, ctx.l1_opts)
+
+      if ctx.persist_l2? and Cache.persistable?(result, ctx.opts) do
+        Cache.adapter_put_many(
+          ctx.l2,
+          [{hash_key, ctx.contract_key, state, result}],
+          ctx.l2_opts
+        )
+      end
+    end
+
+    result
+  end
+
+  defp dispatch_many(contract_mod, contract_key, states, opts) do
+    prep = contract_mod.prepared(contract_key)
+
+    if Keyword.get(opts, :cache?, true) do
+      evaluate_many_cached(contract_key, states, prep, opts)
+    else
+      evaluate_many_concurrent(states, prep, opts)
+    end
+  end
+
+  defp evaluate_many_cached(contract_key, states, prep, opts) do
+    ctx = build_cache_ctx(contract_key, opts)
+    indexed = Enum.with_index(states)
+    keys = Enum.map(indexed, fn {state, _idx} -> Cache.key(state, prep, opts) end)
+
+    l1_hits = Cache.adapter_get_many(ctx.l1, keys, ctx.l1_opts)
+
+    {l1_resolved, l1_misses} =
+      indexed
+      |> Enum.zip(keys)
+      |> Enum.split_with(fn {_item, key} -> Map.has_key?(l1_hits, key) end)
+
+    l1_results =
+      Map.new(l1_resolved, fn {{_state, idx}, key} ->
+        {idx, Map.fetch!(l1_hits, key)}
+      end)
+
+    l2_keys = Enum.map(l1_misses, fn {_item, key} -> key end)
+    l2_hits = if ctx.use_l2?, do: Cache.adapter_get_many(ctx.l2, l2_keys, ctx.l2_opts), else: %{}
+
+    {l2_resolved, net_misses} =
+      Enum.split_with(l1_misses, fn {_item, key} -> Map.has_key?(l2_hits, key) end)
+
+    l2_results =
+      Map.new(l2_resolved, fn {{_state, idx}, key} ->
+        res = Map.fetch!(l2_hits, key)
+        Cache.adapter_put(ctx.l1, key, res, ctx.l1_opts)
+        {idx, res}
+      end)
+
+    net_states = Enum.map(net_misses, fn {{state, _idx}, _key} -> state end)
+    net_raw_results = evaluate_many_concurrent(net_states, prep, opts)
+
+    {net_results, l2_to_persist} =
+      net_misses
+      |> Enum.zip(net_raw_results)
+      |> Enum.reduce({%{}, []}, &record_net_result(&1, &2, ctx, contract_key))
+
+    if l2_to_persist != [] do
+      Cache.adapter_put_many(ctx.l2, Enum.reverse(l2_to_persist), ctx.l2_opts)
+    end
+
+    all_results = l1_results |> Map.merge(l2_results) |> Map.merge(net_results)
+
+    0..(length(states) - 1)
+    |> Enum.map(&Map.fetch!(all_results, &1))
+  end
+
+  defp record_net_result(
+         {{{state, idx}, key}, {:ok, _} = res},
+         {res_acc, l2_acc},
+         ctx,
+         contract_key
+       ) do
+    Cache.adapter_put(ctx.l1, key, res, ctx.l1_opts)
+
+    new_l2 =
+      if ctx.persist_l2? and Cache.persistable?(res, ctx.opts) do
+        [{key, contract_key, state, res} | l2_acc]
+      else
+        l2_acc
+      end
+
+    {Map.put(res_acc, idx, res), new_l2}
+  end
+
+  defp record_net_result({{{_state, idx}, _key}, res}, {res_acc, l2_acc}, _ctx, _contract_key) do
+    {Map.put(res_acc, idx, res), l2_acc}
+  end
+
+  defp evaluate_many_concurrent([], _prep, _opts), do: []
+
+  defp evaluate_many_concurrent(states, prep, opts) do
+    max_concurrency = Keyword.get(opts, :max_concurrency, @default_max_concurrency)
+
+    task_timeout =
+      Keyword.get(opts, :attempt_timeout_ms) ||
+        Keyword.get(opts, :task_timeout_ms) ||
+        Keyword.get(opts, :receive_timeout) ||
+        Keyword.get(opts, :timeout_ms) ||
+        Keyword.get(opts, :timeout) ||
+        @default_task_timeout
+
+    states
+    |> Task.async_stream(
+      fn state -> evaluate_single_uncached(state, prep, opts) end,
+      max_concurrency: max_concurrency,
+      timeout: task_timeout,
+      ordered: true,
+      on_timeout: :kill_task
+    )
+    |> Enum.map(fn
+      {:ok, result} -> result
+      {:exit, reason} -> {:error, {:task_exit, reason}}
+    end)
   end
 
   defp build_cache_ctx(contract_key, opts) do
@@ -751,218 +498,222 @@ defmodule SystemOneDSL.Runner do
     end
   end
 
-  defp resolve_l1_miss(ctx, hash_key, state, prep) do
-    case ctx.use_l2? && Cache.adapter_get(ctx.l2, hash_key, ctx.l2_opts) do
-      {:ok, l2_result} ->
-        Cache.adapter_put(ctx.l1, hash_key, l2_result, ctx.l1_opts)
-        l2_result
+  defp translate_timeout_opt(opts) do
+    case Keyword.get(opts, :receive_timeout) ||
+           Keyword.get(opts, :timeout_ms) ||
+           Keyword.get(opts, :timeout) do
+      ms when is_integer(ms) and ms > 0 -> Keyword.put(opts, :receive_timeout, ms)
+      _ -> opts
+    end
+  end
+
+  defp translate_retry_opt(opts) do
+    if Keyword.has_key?(opts, :max_retries) do
+      opts
+    else
+      case Keyword.get(opts, :retry) do
+        false -> Keyword.put(opts, :max_retries, 0)
+        true -> Keyword.put(opts, :max_retries, 3)
+        n when is_integer(n) and n >= 0 -> Keyword.put(opts, :max_retries, n)
+        _ -> opts
+      end
+    end
+  end
+
+  defp translate_evaluate_path_opt(opts) do
+    case Keyword.get(opts, :evaluate_path) || Keyword.get(opts, :decisions_path) do
+      path when is_binary(path) and path != "" -> Keyword.put(opts, :evaluate_path, path)
+      _ -> opts
+    end
+  end
+
+  defp maybe_attach_cache_bypass_header(opts) do
+    if Keyword.get(opts, :cached, true) == false do
+      http_opts = Keyword.get(opts, :req_http_options, [])
+      merged_headers = put_cache_bypass_header(Keyword.get(http_opts, :headers, []))
+      Keyword.put(opts, :req_http_options, Keyword.put(http_opts, :headers, merged_headers))
+    else
+      opts
+    end
+  end
+
+  defp put_cache_bypass_header(headers) when is_list(headers) do
+    [{"x-ai-cache", "bypass"} | reject_header(headers, "x-ai-cache")]
+  end
+
+  defp put_cache_bypass_header(headers) when is_map(headers) do
+    headers
+    |> Enum.reject(fn {k, _v} -> String.downcase(to_string(k)) == "x-ai-cache" end)
+    |> Map.new()
+    |> Map.put("x-ai-cache", "bypass")
+  end
+
+  defp put_cache_bypass_header(_), do: [{"x-ai-cache", "bypass"}]
+
+  defp reject_header(headers, target) do
+    Enum.reject(headers, fn
+      {k, _v} -> String.downcase(to_string(k)) == target
+      _ -> false
+    end)
+  end
+
+  defp maybe_attach_resolved_api_key(opts) do
+    case api_key(opts) do
+      "" -> Keyword.delete(opts, :api_key)
+      key -> Keyword.put(opts, :api_key, key)
+    end
+  end
+
+  defp resolve_model(opts) do
+    case Keyword.get(opts, :model) do
+      val when is_binary(val) ->
+        case String.trim(val) do
+          "" -> @default_model
+          trimmed -> trimmed
+        end
+
+      {provider, id} when is_atom(provider) and is_binary(id) ->
+        {provider, id}
+
+      {provider, id, model_opts} when is_atom(provider) and is_binary(id) ->
+        {provider, id, model_opts}
 
       _ ->
-        evaluate_live_and_persist(ctx, hash_key, state, prep)
+        @default_model
     end
   end
 
-  defp evaluate_live_and_persist(ctx, hash_key, state, prep) do
-    case build_optional_client(ctx.opts) do
-      {:ok, nil} ->
-        missing_client_error(ctx.opts)
+  defp can_run_or_tier2?(opts) do
+    use_tier2? = Keyword.get(opts, :use_tier2_cache, true)
+    cache_only? = Keyword.get(opts, :cache_only, false)
 
-      {:ok, client} ->
-        result = evaluate_single_uncached(client, state, prep, ctx.opts)
-        Cache.adapter_put(ctx.l1, hash_key, result, ctx.l1_opts)
+    can_call_network?(opts) or cache_only? or (use_tier2? and has_tier2_cache?(opts))
+  end
 
-        if ctx.persist_l2? and Cache.persistable?(result, ctx.opts) do
-          Cache.adapter_put_many(
-            ctx.l2,
-            [{hash_key, ctx.contract_key, state, result}],
-            ctx.l2_opts
-          )
-        end
+  defp can_call_network?(opts) do
+    has_api_key?(opts) or has_http_plug?(opts)
+  end
 
-        result
-
-      {:error, _} = err ->
-        err
+  defp has_http_plug?(opts) do
+    case Keyword.get(opts, :req_http_options) do
+      http_opts when is_list(http_opts) -> Keyword.has_key?(http_opts, :plug)
+      _ -> false
     end
   end
 
-  defp dispatch_many(contract_mod, contract_key, states, opts) do
-    prep = contract_mod.prepared(contract_key)
+  defp has_eval_fn?(merged, eval_fn_key) do
+    configured_key = Keyword.get(merged, :eval_fn_key, :eval_fn)
 
-    if Keyword.get(opts, :cache?, true) do
-      evaluate_many_cached(contract_key, states, prep, opts)
+    Enum.any?([eval_fn_key, configured_key, :eval_fn, :jev_eval_fn], fn key ->
+      is_atom(key) and not is_nil(key) and is_function(Keyword.get(merged, key), 1)
+    end)
+  end
+
+  defp has_tier2_cache?(opts) do
+    normalize_cache_adapter(Keyword.get(opts, :tier2_cache)) != nil
+  end
+
+  defp normalize_cache_adapter(mod) when is_atom(mod) and not is_boolean(mod), do: mod
+  defp normalize_cache_adapter(_), do: nil
+
+  defp valid_contract?(contract_mod, contract_key) do
+    Code.ensure_loaded(contract_mod)
+
+    if function_exported?(contract_mod, :has_contract?, 1) do
+      contract_mod.has_contract?(contract_key)
     else
-      dispatch_many_uncached(states, prep, opts)
+      true
     end
   end
 
-  defp dispatch_many_uncached(states, prep, opts) do
-    case build_optional_client(opts) do
-      {:ok, client} when not is_nil(client) ->
-        SystemOneSDK.evaluate_many(client, states, prep, build_batch_sdk_opts(opts))
+  defp resolve_eval_fn(opts) do
+    eval_fn_key = Keyword.get(opts, :eval_fn_key, :eval_fn)
 
-      {:ok, nil} ->
-        err = missing_client_error(opts)
-        Enum.map(states, fn _ -> err end)
-
-      {:error, _} = err ->
-        Enum.map(states, fn _ -> err end)
-    end
+    Keyword.get(opts, eval_fn_key) || Keyword.get(opts, :eval_fn) ||
+      Keyword.get(opts, :jev_eval_fn)
   end
 
-  defp build_batch_sdk_opts(opts) do
-    eval_opts =
-      if Keyword.has_key?(opts, :attempt_timeout_ms) do
-        Keyword.take(opts, @eval_sdk_options -- [:timeout, :timeout_ms])
+  defp merge_module_opts(contract_mod, opts) do
+    Code.ensure_loaded(contract_mod)
+
+    base_opts =
+      if function_exported?(contract_mod, :__system_one_dsl_opts__, 0) do
+        contract_mod.__system_one_dsl_opts__()
       else
-        Keyword.take(opts, @eval_sdk_options)
+        []
       end
 
-    batch_opts = Keyword.take(opts, @batch_sdk_options)
+    otp_app = Keyword.get(opts, :otp_app) || Keyword.get(base_opts, :otp_app)
 
-    eval_opts
-    |> Keyword.merge(batch_opts)
-    |> Keyword.put_new(:max_concurrency, 10)
-    |> Keyword.put(:ordered, true)
-    |> Keyword.put(:on_error, :collect)
+    app_mod_opts =
+      case otp_app && Application.get_env(otp_app, contract_mod) do
+        kw when is_list(kw) -> kw
+        _ -> []
+      end
+
+    base_opts
+    |> merge_opts_layer(app_mod_opts)
+    |> merge_opts_layer(opts)
   end
 
-  defp evaluate_many_cached(contract_key, states, prep, opts) do
-    ctx = build_cache_ctx(contract_key, opts)
+  defp merge_opts_layer(lower_opts, higher_opts) do
+    lower_opts
+    |> maybe_drop_shadowed_api_keys(higher_opts)
+    |> Keyword.merge(higher_opts)
+  end
 
-    indexed_states =
-      states
-      |> Enum.with_index()
-      |> Enum.map(fn {st, idx} -> {idx, st, Cache.key(st, prep, opts)} end)
-
-    {cached_map, misses, l1_backfills} = partition_many_cache(indexed_states, ctx)
-
-    if ctx.persist_l2? and l1_backfills != [] do
-      Cache.adapter_put_many(ctx.l2, l1_backfills, ctx.l2_opts)
+  defp maybe_drop_shadowed_api_keys(lower_opts, higher_opts) do
+    has_override? = fn key ->
+      non_blank_secret(Keyword.get(higher_opts, key)) != nil or
+        explicit_blank_opt?(higher_opts, [key])
     end
 
-    final_map = resolve_many_misses(misses, cached_map, prep, ctx)
-    Enum.map(0..(length(states) - 1), fn idx -> Map.fetch!(final_map, idx) end)
-  end
-
-  defp partition_many_cache(indexed_states, ctx) do
-    all_keys = Enum.map(indexed_states, &elem(&1, 2))
-    l1_hits = Cache.adapter_get_many(ctx.l1, all_keys, ctx.l1_opts)
-    {existing_l2_for_l1, l2_hits} = preload_l2_maps(indexed_states, l1_hits, ctx)
-
-    {cached_map, rev_misses, rev_bf} =
-      Enum.reduce(indexed_states, {%{}, [], []}, fn item, acc ->
-        classify_many_item(item, acc, l1_hits, existing_l2_for_l1, l2_hits, ctx)
-      end)
-
-    {cached_map, Enum.reverse(rev_misses), Enum.uniq_by(Enum.reverse(rev_bf), &elem(&1, 0))}
-  end
-
-  defp preload_l2_maps(indexed_states, l1_hits, ctx) do
-    l1_hit_keys = Map.keys(l1_hits)
-
-    existing_l2 =
-      if ctx.persist_l2? and l1_hit_keys != [] do
-        Cache.adapter_get_many(ctx.l2, l1_hit_keys, ctx.l2_opts)
+    lower_opts
+    |> then(fn kw ->
+      if has_override?.(:api_key) do
+        Keyword.delete(kw, :typesafe_api_key)
       else
-        %{}
+        kw
       end
-
-    l1_miss_keys =
-      indexed_states
-      |> Enum.reject(fn {_idx, _st, hk} -> Map.has_key?(l1_hits, hk) end)
-      |> Enum.map(&elem(&1, 2))
-
-    l2_hits =
-      if ctx.use_l2? and l1_miss_keys != [] do
-        Cache.adapter_get_many(ctx.l2, l1_miss_keys, ctx.l2_opts)
+    end)
+    |> then(fn kw ->
+      if has_override?.(:typesafe_api_key) do
+        Keyword.delete(kw, :api_key)
       else
-        %{}
+        kw
       end
-
-    {existing_l2, l2_hits}
+    end)
   end
 
-  defp classify_many_item(
-         {idx, st, hk},
-         {acc_map, acc_misses, acc_bf},
-         l1_hits,
-         existing_l2,
-         l2_hits,
-         ctx
-       ) do
+  defp resolve_key_candidates(opts, opt_keys, fallback_funs) do
+    opt_val = Enum.find_value(opt_keys, &non_blank_secret(Keyword.get(opts, &1)))
+
     cond do
-      Map.has_key?(l1_hits, hk) ->
-        l1_res = Map.fetch!(l1_hits, hk)
-        bf = maybe_prepend_backfill(acc_bf, hk, st, l1_res, existing_l2, ctx)
-        {Map.put(acc_map, idx, l1_res), acc_misses, bf}
+      is_binary(opt_val) ->
+        opt_val
 
-      Map.has_key?(l2_hits, hk) ->
-        l2_res = Map.fetch!(l2_hits, hk)
-        Cache.adapter_put(ctx.l1, hk, l2_res, ctx.l1_opts)
-        {Map.put(acc_map, idx, l2_res), acc_misses, acc_bf}
+      explicit_blank_opt?(opts, opt_keys) ->
+        ""
 
       true ->
-        {acc_map, [{idx, st, hk} | acc_misses], acc_bf}
+        Enum.find_value(fallback_funs, fn fun -> non_blank_secret(fun.()) end)
     end
   end
 
-  defp maybe_prepend_backfill(acc_bf, hk, st, l1_res, existing_l2, ctx) do
-    if ctx.persist_l2? and Cache.persistable?(l1_res, ctx.opts) and
-         not Map.has_key?(existing_l2, hk) do
-      [{hk, ctx.contract_key, st, l1_res} | acc_bf]
-    else
-      acc_bf
-    end
-  end
-
-  defp resolve_many_misses([], cached_map, _prep, _ctx), do: cached_map
-
-  defp resolve_many_misses(misses, cached_map, prep, ctx) do
-    case build_optional_client(ctx.opts) do
-      {:ok, nil} ->
-        fill_many_error(misses, cached_map, missing_client_error(ctx.opts))
-
-      {:ok, client} ->
-        execute_many_misses(misses, cached_map, client, prep, ctx)
-
-      {:error, _} = err ->
-        fill_many_error(misses, cached_map, err)
-    end
-  end
-
-  defp fill_many_error(misses, cached_map, err) do
-    Enum.reduce(misses, cached_map, fn {idx, _st, _hk}, acc ->
-      Map.put(acc, idx, err)
+  defp explicit_blank_opt?(opts, keys) do
+    Enum.any?(keys, fn key ->
+      case Keyword.fetch(opts, key) do
+        {:ok, false} -> true
+        {:ok, bin} when is_binary(bin) -> String.trim(bin) == ""
+        _ -> false
+      end
     end)
   end
 
-  defp execute_many_misses(misses, cached_map, client, prep, ctx) do
-    unique_misses = Enum.uniq_by(misses, &elem(&1, 2))
-    miss_states = Enum.map(unique_misses, fn {_idx, st, _hk} -> st end)
-
-    live_results =
-      SystemOneSDK.evaluate_many(client, miss_states, prep, build_batch_sdk_opts(ctx.opts))
-
-    {results_by_hk, to_persist} =
-      Enum.zip(unique_misses, live_results)
-      |> Enum.reduce({%{}, []}, fn {{_idx, st, hash_key}, res}, {res_acc, persist_acc} ->
-        Cache.adapter_put(ctx.l1, hash_key, res, ctx.l1_opts)
-        next_res = Map.put(res_acc, hash_key, res)
-
-        if ctx.persist_l2? and Cache.persistable?(res, ctx.opts) do
-          {next_res, [{hash_key, ctx.contract_key, st, res} | persist_acc]}
-        else
-          {next_res, persist_acc}
-        end
-      end)
-
-    if ctx.persist_l2? and to_persist != [] do
-      Cache.adapter_put_many(ctx.l2, Enum.reverse(to_persist), ctx.l2_opts)
+  defp non_blank_secret(raw) do
+    case resolve_secret(raw) do
+      val when is_binary(val) and val != "" -> val
+      _ -> nil
     end
-
-    Enum.reduce(misses, cached_map, fn {idx, _st, hash_key}, acc ->
-      Map.put(acc, idx, Map.fetch!(results_by_hk, hash_key))
-    end)
   end
 end

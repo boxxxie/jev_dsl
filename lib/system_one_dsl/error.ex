@@ -33,7 +33,7 @@ defmodule SystemOneDSL.Error do
                details: nil
 
   @doc """
-  Builds a `:no_api_key` exception when neither a `TYPESAFE_API_KEY` nor an offline cache/mock is available.
+  Builds a `:no_api_key` exception when neither a provider API key nor an offline cache/mock is available.
   """
   @spec no_api_key(atom() | String.t() | nil) :: t()
   def no_api_key(contract \\ nil) do
@@ -41,7 +41,7 @@ defmodule SystemOneDSL.Error do
       type: :no_api_key,
       contract: contract,
       message:
-        "No TYPESAFE_API_KEY configured for SystemOneDSL evaluation" <>
+        "No API key configured for SystemOneDSL evaluation" <>
           format_contract_suffix(contract)
     }
   end
@@ -86,14 +86,13 @@ defmodule SystemOneDSL.Error do
   end
 
   @doc """
-  Converts an error reason from `evaluate/3` into a raisable exception (`SystemOneDSL.Error` or `SystemOneSDK.Error`).
+  Converts an error reason from `evaluate/3` into a raisable exception (`SystemOneDSL.Error`).
   """
-  @spec from_reason(term(), atom() | String.t() | nil) :: Exception.t()
+  @spec from_reason(term(), atom() | String.t() | nil) :: t()
   def from_reason(%__MODULE__{contract: nil} = err, contract) when not is_nil(contract),
     do: %__MODULE__{err | contract: contract}
 
   def from_reason(%__MODULE__{} = err, _contract), do: err
-  def from_reason(%SystemOneSDK.Error{} = err, _contract), do: err
   def from_reason(:no_api_key, contract), do: no_api_key(contract)
   def from_reason(:cache_miss, contract), do: cache_miss(contract)
 
@@ -105,9 +104,34 @@ defmodule SystemOneDSL.Error do
     }
   end
 
-  def from_reason(other, contract) when is_exception(other) do
+  def from_reason(%ReqLLM.Error.Invalid.Parameter{} = err, contract) do
     %__MODULE__{
-      type: :evaluation_failed,
+      type: :invalid_options,
+      contract: contract,
+      details: err,
+      message: Exception.message(err)
+    }
+  end
+
+  def from_reason(%ReqLLM.Error.API.Response{} = err, contract) do
+    %__MODULE__{
+      type: :provider_error,
+      contract: contract,
+      details: err,
+      message: Exception.message(err)
+    }
+  end
+
+  def from_reason(other, contract) when is_exception(other) do
+    type =
+      if req_llm_error?(other) do
+        :provider_error
+      else
+        :evaluation_failed
+      end
+
+    %__MODULE__{
+      type: type,
       contract: contract,
       details: other,
       message: Exception.message(other)
@@ -122,6 +146,10 @@ defmodule SystemOneDSL.Error do
       message:
         "SystemOneDSL evaluation failed#{format_contract_suffix(contract)}: #{inspect(other)}"
     }
+  end
+
+  defp req_llm_error?(%{__struct__: mod}) do
+    mod |> Atom.to_string() |> String.starts_with?("Elixir.ReqLLM.Error.")
   end
 
   defp format_contract_suffix(nil), do: ""

@@ -1,7 +1,7 @@
 defmodule SystemOneDSL.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.2.0"
   @source_url "https://github.com/boxxxie/jev_dsl"
 
   def project do
@@ -15,7 +15,7 @@ defmodule SystemOneDSL.MixProject do
       aliases: aliases(),
       deps: deps(),
       description:
-        "Compile-time contract DSL, two-tier content-addressed cache, and execution runner for TypeSafe Jev (SystemOneSDK).",
+        "Compile-time contract DSL, two-tier content-addressed cache, and execution runner for ReqLLM.Evaluation (TypeSafe Jev, Gemini Decisions, and more).",
       source_url: @source_url,
       homepage_url: @source_url,
       package: package(),
@@ -43,10 +43,7 @@ defmodule SystemOneDSL.MixProject do
 
   defp deps do
     [
-      {:system_one_sdk,
-       git: "https://github.com/boxxxie/system_one_sdk.git",
-       branch: "feat/gemini-decisions-provider",
-       sparse: "packages/system_one_sdk"},
+      {:req_llm, "~> 1.32"},
       {:jason, "~> 1.4"},
       {:nimble_options, "~> 1.1"},
       {:telemetry, "~> 1.3"},
@@ -54,7 +51,8 @@ defmodule SystemOneDSL.MixProject do
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
-      {:stream_data, "~> 1.1", only: [:dev, :test]}
+      {:stream_data, "~> 1.1", only: [:dev, :test]},
+      {:plug, "~> 1.16", only: :test}
     ]
   end
 
@@ -82,6 +80,7 @@ defmodule SystemOneDSL.MixProject do
           SystemOneDSL,
           SystemOneDSL.Contract,
           SystemOneDSL.Question,
+          SystemOneDSL.Prepared,
           SystemOneDSL.CUE
         ],
         "Caching & Execution": [

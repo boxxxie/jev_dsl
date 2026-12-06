@@ -7,42 +7,20 @@ defmodule SystemOneDSL.Cache do
 
   Every cache key (`"jev_<sha256>"`) is derived deterministically from:
   1. The recursively canonicalized input `state` map (`canonicalize/1`).
-  2. The compile-time `%SystemOneSDK.Prepared{fingerprint: fp}` SHA-256 digest of the contract's
+  2. The compile-time `%SystemOneDSL.Prepared{fingerprint: fp}` SHA-256 digest of the contract's
      instructions, question types, and criteria.
-
-  Because `prepared.fingerprint` changes whenever a prompt or criterion is edited in `defnoul`,
-  `defchoice`, `defscore`, `defcontract`, or `defjev`, stale cached evaluations are invalidated automatically
-  at compile time without manual cache flushing.
+  3. The resolved `ReqLLM` model spec (default `"typesafe:jev-latest"`), preventing
+     cross-model collisions across providers or model versions.
 
   ## Telemetry Events
 
   `SystemOneDSL.Cache` emits the following `:telemetry` events:
-  * `[:system_one_dsl, :cache, :hit]` — Measurements: `%{duration: native_time}`. Metadata: `%{cache_key: String.t(), adapter: module(), tier: :l1 | :l2, contract: atom() | String.t() | nil}`.
-  * `[:system_one_dsl, :cache, :miss]` — Measurements: `%{duration: native_time}`. Metadata: `%{cache_key: String.t(), adapter: module(), tier: :l1 | :l2, contract: atom() | String.t() | nil}`.
-  * `[:system_one_dsl, :cache, :write]` — Measurements: `%{duration: native_time}`. Metadata: `%{cache_key: String.t(), adapter: module(), tier: :l1 | :l2, contract: atom() | String.t() | nil}`.
-
-  ## Implementing a Custom Cache Adapter
-
-      defmodule MyApp.ContractCacheAdapter do
-        @behaviour SystemOneDSL.Cache
-
-        @impl true
-        def get(key, _opts) do
-          case MyApp.Cache.get(key) do
-            {:ok, value} when not is_nil(value) -> {:ok, value}
-            _ -> :miss
-          end
-        end
-
-        @impl true
-        def put(key, value, opts) do
-          ttl = Keyword.get(opts, :ttl, 604_800)
-          MyApp.Cache.put(key, value, ttl: ttl)
-        end
-      end
+  * `[:system_one_dsl, :cache, :hit]`
+  * `[:system_one_dsl, :cache, :miss]`
+  * `[:system_one_dsl, :cache, :write]`
   """
 
-  alias SystemOneSDK.Providers.GeminiDecisions
+  alias SystemOneDSL.Prepared
 
   @type cache_key :: String.t()
   @type batch_entry :: {cache_key(), atom() | String.t(), map(), term()}
@@ -58,113 +36,56 @@ defmodule SystemOneDSL.Cache do
 
   @optional_callbacks [get_many: 2, put_many: 2]
 
+  @default_model "typesafe:jev-latest"
   @default_min_confidence 0.65
   @default_ttl 3600 * 24 * 7
   @low_confidence_ttl 300
 
   @doc """
-  Computes a deterministic `"jev_<sha256>"` cache key from `state` and a `%SystemOneSDK.Prepared{}`
+  Computes a deterministic `"jev_<sha256>"` cache key from `state` and a `%SystemOneDSL.Prepared{}`
   contract (or fingerprint string / contract key with `:contract_module`).
-
-  ## Examples
-
-      iex> key1 = SystemOneDSL.Cache.key(%{a: 1, b: [%{c: 2}]}, "fp_1")
-      iex> key2 = SystemOneDSL.Cache.key(%{"a" => 1, "b" => [%{"c" => 2}]}, "fp_1")
-      iex> key1 == key2
-      true
-      iex> String.starts_with?(key1, "jev_")
-      true
   """
-  @spec key(term(), SystemOneSDK.Prepared.t() | String.t() | term(), keyword()) :: cache_key()
+  @spec key(term(), Prepared.t() | String.t() | term(), keyword()) :: cache_key()
   def key(state, prepared, opts \\ []) do
     hash_identity("jev", identity(state, prepared, opts))
   end
 
   @doc """
-  Builds the canonical identity map combining the evaluation `state` and contract `fingerprint`.
+  Builds the canonical model-aware identity map combining the resolved `ReqLLM` model,
+  evaluation `state`, and contract `fingerprint`.
   """
-  @spec identity(term(), SystemOneSDK.Prepared.t() | String.t() | term(), keyword()) :: map()
+  @spec identity(term(), Prepared.t() | String.t() | term(), keyword()) :: map()
   def identity(state, prepared, opts \\ []) do
     fp = extract_fingerprint(prepared, opts)
-
-    case Keyword.get(opts, :client) do
-      %SystemOneSDK.Client{provider: GeminiDecisions, provider_client: pclient} = client ->
-        gemini_client_identity(state, fp, client, pclient, opts)
-
-      %SystemOneSDK.Client{} ->
-        %{service: :system_one, state: state, fingerprint: fp}
-
-      _ ->
-        backend_identity(state, fp, opts)
-    end
-  end
-
-  defp gemini_client_identity(state, fp, client, pclient, opts) do
-    decisions_mode =
-      case pclient do
-        %GeminiDecisions.Client{decisions_mode: mode} -> mode
-        _ -> :unified
-      end
-
-    model =
-      Keyword.get(opts, :model) || client.default_model ||
-        (pclient && pclient.default_model) || "gemini-decision-1"
+    model = resolve_model_spec(opts)
 
     %{
-      service: :gemini_decisions,
-      decisions_mode: decisions_mode,
       model: model,
       state: state,
       fingerprint: fp
     }
   end
 
-  defp backend_identity(state, fp, opts) do
-    case Keyword.get(opts, :backend, :system_one) do
-      :gemini_decisions ->
-        decisions_mode =
-          case Keyword.get(opts, :decisions_mode) do
-            nil ->
-              :unified
+  defp resolve_model_spec(opts) do
+    case Keyword.get(opts, :model) do
+      val when is_binary(val) ->
+        case String.trim(val) do
+          "" -> @default_model
+          trimmed -> trimmed
+        end
 
-            mode when mode in [:unified, :native] ->
-              mode
+      {provider, id} when is_atom(provider) and is_binary(id) ->
+        "#{provider}:#{id}"
 
-            other ->
-              raise SystemOneDSL.Error.invalid_options(
-                      "Invalid :decisions_mode #{inspect(other)}. Expected :unified or :native.",
-                      %{decisions_mode: other}
-                    )
-          end
+      {provider, id, _model_opts} when is_atom(provider) and is_binary(id) ->
+        "#{provider}:#{id}"
 
-        %{
-          service: :gemini_decisions,
-          decisions_mode: decisions_mode,
-          model: Keyword.get(opts, :model) || "gemini-decision-1",
-          state: state,
-          fingerprint: fp
-        }
-
-      backend when backend in [:system_one, nil] ->
-        %{
-          service: :system_one,
-          state: state,
-          fingerprint: fp
-        }
-
-      other ->
-        raise SystemOneDSL.Error.invalid_options(
-                "Invalid :backend #{inspect(other)}. Expected :system_one or :gemini_decisions.",
-                %{backend: other}
-              )
+      _ ->
+        @default_model
     end
   end
 
-  defp extract_fingerprint(%SystemOneSDK.Prepared{fingerprint: fp}, _opts) when is_binary(fp),
-    do: fp
-
-  defp extract_fingerprint(%SystemOneSDK.Prepared{json: json}, _opts) when is_binary(json),
-    do: json
+  defp extract_fingerprint(%Prepared{fingerprint: fp}, _opts) when is_binary(fp), do: fp
 
   defp extract_fingerprint(contract_key, opts)
        when is_atom(contract_key) or is_binary(contract_key) do
@@ -182,8 +103,8 @@ defmodule SystemOneDSL.Cache do
   end
 
   defp extract_fingerprint(questions, _opts) when is_list(questions) do
-    case SystemOneSDK.prepare(questions) do
-      {:ok, %SystemOneSDK.Prepared{fingerprint: fp}} when is_binary(fp) -> fp
+    case Prepared.prepare(questions) do
+      {:ok, %Prepared{fingerprint: fp}} -> fp
       _ -> questions
     end
   end
@@ -193,11 +114,6 @@ defmodule SystemOneDSL.Cache do
   @doc """
   Recursively normalizes structs, maps, lists, and tuples into a canonical form with string keys
   for deterministic binary serialization.
-
-  ## Examples
-
-      iex> SystemOneDSL.Cache.canonicalize(%{a: 1, nested: {%{b: 2}}})
-      %{"a" => 1, "nested" => {:__tuple__, [%{"b" => 2}]}}
   """
   @spec canonicalize(term()) :: term()
   def canonicalize(%{__struct__: _} = struct), do: struct |> Map.from_struct() |> canonicalize()
@@ -224,13 +140,19 @@ defmodule SystemOneDSL.Cache do
   end
 
   @doc """
-  Returns `true` if a `SystemOneSDK` response meets the minimum confidence threshold
-  for long-lived caching (`:min_confidence`, default `0.65`).
+  Returns `true` if a `%ReqLLM.Response{}` (or plain map double) meets the minimum
+  confidence threshold for long-lived caching (`:min_confidence`, default `0.65`).
   """
   @spec cacheable?(term(), keyword()) :: boolean()
   def cacheable?(result, opts \\ [])
 
-  def cacheable?({:ok, %SystemOneSDK.SystemOneResponse{answers: answers}}, opts)
+  def cacheable?({:ok, %ReqLLM.Response{object: answers}}, opts)
+      when is_map(answers) and map_size(answers) > 0 do
+    min_conf = resolve_min_confidence(opts)
+    Enum.all?(Map.values(answers), &answer_confident?(&1, min_conf))
+  end
+
+  def cacheable?({:ok, %{object: answers}}, opts)
       when is_map(answers) and map_size(answers) > 0 do
     min_conf = resolve_min_confidence(opts)
     Enum.all?(Map.values(answers), &answer_confident?(&1, min_conf))
@@ -252,11 +174,15 @@ defmodule SystemOneDSL.Cache do
   end
 
   @doc """
-  Returns `true` if the evaluation result is a valid `SystemOneResponse` eligible for
-  durable Tier-2 persistence.
+  Returns `true` if the evaluation result is a valid `%ReqLLM.Response{}` (or cacheable double)
+  eligible for durable Tier-2 persistence.
   """
   @spec persistable?(term(), keyword()) :: boolean()
-  def persistable?({:ok, %SystemOneSDK.SystemOneResponse{}}, _opts), do: true
+  def persistable?({:ok, %ReqLLM.Response{object: answers}}, _opts)
+      when is_map(answers) and map_size(answers) > 0 do
+    not contains_refusal?(answers)
+  end
+
   def persistable?(result, opts), do: cacheable?(result, opts)
 
   @doc """
@@ -271,13 +197,36 @@ defmodule SystemOneDSL.Cache do
       cacheable?(result, opts) ->
         {:ok, base_ttl}
 
-      match?({:ok, %SystemOneSDK.SystemOneResponse{}}, result) ->
+      low_confidence_ok_response?(result) ->
         {:ok, min(base_ttl, @low_confidence_ttl)}
 
       true ->
         :skip
     end
   end
+
+  defp low_confidence_ok_response?({:ok, %ReqLLM.Response{object: answers}})
+       when is_map(answers) and map_size(answers) > 0,
+       do: not contains_refusal?(answers)
+
+  defp low_confidence_ok_response?({:ok, %{object: answers}})
+       when is_map(answers) and map_size(answers) > 0,
+       do: not contains_refusal?(answers)
+
+  defp low_confidence_ok_response?({:ok, %{answers: answers}})
+       when is_map(answers) and map_size(answers) > 0,
+       do: not contains_refusal?(answers)
+
+  defp low_confidence_ok_response?(_), do: false
+
+  defp contains_refusal?(answers) when is_map(answers) do
+    Enum.any?(Map.values(answers), &refusal_answer?/1)
+  end
+
+  defp refusal_answer?(%{"type" => "refusal"}), do: true
+  defp refusal_answer?(%{type: :refusal}), do: true
+  defp refusal_answer?(%{type: "refusal"}), do: true
+  defp refusal_answer?(_), do: false
 
   defp resolve_base_ttl(opts) do
     case Keyword.get(opts, :cache_ttl) || Keyword.get(opts, :ttl) do
@@ -286,38 +235,13 @@ defmodule SystemOneDSL.Cache do
     end
   end
 
-  defp answer_confident?(%SystemOneSDK.ChoiceAnswer{probabilities: probs}, min_conf)
+  defp answer_confident?(%{"type" => "refusal"}, _min_conf), do: false
+  defp answer_confident?(%{type: :refusal}, _min_conf), do: false
+  defp answer_confident?(%{type: "refusal"}, _min_conf), do: false
+
+  defp answer_confident?(%{"probabilities" => probs}, min_conf)
        when is_map(probs) and map_size(probs) > 0 do
     Enum.max(Map.values(probs)) >= min_conf
-  end
-
-  defp answer_confident?(%SystemOneSDK.ChoiceAnswer{confidence: conf}, min_conf)
-       when is_number(conf) do
-    conf >= min_conf
-  end
-
-  defp answer_confident?(%SystemOneSDK.NoulAnswer{noul: noul}, min_conf)
-       when is_number(noul) do
-    max(noul, 1.0 - noul) >= min_conf
-  end
-
-  defp answer_confident?(%SystemOneSDK.ScoreAnswer{confidence: conf}, min_conf)
-       when is_number(conf) do
-    conf >= min_conf
-  end
-
-  defp answer_confident?(%SystemOneSDK.ScoreAnswer{probabilities: probs}, min_conf)
-       when is_map(probs) and map_size(probs) > 0 do
-    Enum.max(Map.values(probs)) >= min_conf
-  end
-
-  defp answer_confident?(%SystemOneSDK.ScoreAnswer{score: score}, _min_conf)
-       when is_number(score),
-       do: true
-
-  defp answer_confident?(%{confidence: conf, score: score}, min_conf)
-       when is_number(conf) and is_number(score) do
-    conf >= min_conf
   end
 
   defp answer_confident?(%{probabilities: probs}, min_conf)
@@ -325,8 +249,24 @@ defmodule SystemOneDSL.Cache do
     Enum.max(Map.values(probs)) >= min_conf
   end
 
+  defp answer_confident?(%{"confidence" => conf}, min_conf) when is_number(conf) do
+    conf >= min_conf
+  end
+
   defp answer_confident?(%{confidence: conf}, min_conf) when is_number(conf) do
     conf >= min_conf
+  end
+
+  defp answer_confident?(%{"probability" => prob}, min_conf) when is_number(prob) do
+    max(prob, 1.0 - prob) >= min_conf
+  end
+
+  defp answer_confident?(%{probability: prob}, min_conf) when is_number(prob) do
+    max(prob, 1.0 - prob) >= min_conf
+  end
+
+  defp answer_confident?(%{"noul" => noul}, min_conf) when is_number(noul) do
+    max(noul, 1.0 - noul) >= min_conf
   end
 
   defp answer_confident?(%{noul: noul}, min_conf) when is_number(noul) do
@@ -359,7 +299,6 @@ defmodule SystemOneDSL.Cache do
 
   @doc """
   Batch-reads `keys` from `adapter` using `get_many/2` if exported, falling back to `adapter_get/3`.
-  Returns a map of `%{cache_key => cached_value}` for all hits.
   """
   @spec adapter_get_many(module() | nil, [cache_key()], keyword()) :: %{
           optional(cache_key()) => term()

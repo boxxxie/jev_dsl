@@ -4,20 +4,6 @@ defmodule SystemOneDSL.Cache.ETS do
 
   Provides concurrent read/write access with monotonic TTL expiration so `SystemOneDSL`
   works out of the box in any Elixir application without external cache dependencies.
-
-  ## Supervision & ETS Table Ownership
-
-  `SystemOneDSL.Cache.ETS` can be used in two modes:
-
-  1. **Supervised Mode (Recommended for Production & `async: true` Tests):**
-     Add `{SystemOneDSL.Cache.ETS, name: MyApp.ContractCache, table: :my_app_contract_cache}` to your
-     application's supervision tree (or `start_supervised!/1` in tests). The GenServer
-     owns the ETS table and periodically prunes expired keys.
-
-  2. **Zero-Config On-Demand Mode:**
-     If `get/2` or `put/3` is called before a server is started, `ensure_table/1`
-     creates the named ETS table and attaches a lightweight heir receiver so the table
-     survives even if the first caller was a short-lived `Task` or request process.
   """
 
   use GenServer
