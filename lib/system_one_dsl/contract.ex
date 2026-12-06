@@ -24,8 +24,8 @@ end
 
 defmodule SystemOneDSL.Contract do
   @moduledoc """
-  Typed representation of a compiled `SystemOneSDK` / decision contract,
-  wrapping the question definitions and the build-time validated `%SystemOneSDK.Prepared{}` struct.
+  Typed representation of a compiled `SystemOneDSL` decision contract,
+  wrapping the question definitions and the build-time validated `%SystemOneDSL.Prepared{}` struct.
   """
 
   @enforce_keys [:name, :questions, :prepared]
@@ -34,6 +34,6 @@ defmodule SystemOneDSL.Contract do
   @type t :: %__MODULE__{
           name: atom(),
           questions: [SystemOneDSL.Question.t()],
-          prepared: SystemOneSDK.Prepared.t()
+          prepared: SystemOneDSL.Prepared.t()
         }
 end

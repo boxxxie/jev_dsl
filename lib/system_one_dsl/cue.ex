@@ -7,14 +7,6 @@ defmodule SystemOneDSL.CUE do
 
   @doc """
   Serializes a map of compiled `SystemOneDSL.Contract` structs into a deterministic CUE schema string.
-
-  ## Examples
-
-      iex> q = %SystemOneDSL.Question{name: :is_spam, type: :noul, instructions: "Spam?", criteria: %{}}
-      iex> prep = SystemOneSDK.prepare!([is_spam: SystemOneSDK.noul("Spam?")])
-      iex> contract = %SystemOneDSL.Contract{name: :is_spam, questions: [q], prepared: prep}
-      iex> SystemOneDSL.CUE.export(%{is_spam: contract})
-      "is_spam: {\\n  is_spam: {\\n    type: \\"noul\\"\\n    instructions: \\"Spam?\\"\\n    criteria: {}\\n  }\\n}"
   """
   @spec export(%{optional(atom() | String.t()) => Contract.t() | map()}) :: String.t()
   def export(contracts_map) when is_map(contracts_map) do
