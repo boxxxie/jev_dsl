@@ -4,7 +4,7 @@
 [![Hex.pm](https://img.shields.io/hexpm/v/system_one_dsl.svg)](https://hex.pm/packages/system_one_dsl)
 [![HexDocs](https://img.shields.io/badge/docs-hexdocs-blue.svg)](https://hexdocs.pm/system_one_dsl)
 [![License: MIT](https://img.shields.io/hexpm/l/system_one_dsl.svg)](LICENSE)
-[![Elixir](https://img.shields.io/badge/elixir-~%3E%201.19-purple.svg)](https://elixir-lang.org)
+[![Elixir](https://img.shields.io/badge/elixir-~%3E%201.20-purple.svg)](https://elixir-lang.org)
 
 Compile-time Elixir macro DSL, model-aware two-tier content-addressed cache, and execution runner for `ReqLLM.Evaluation` — supporting TypeSafe Jev (`typesafe:jev-latest`), Google Gemini Decisions (`google:gemini-decision-1`), OpenAI Decisions (`openai:gpt-6-luna`), OpenRouter Decisions, and Azure Microsoft Decisions.
 
