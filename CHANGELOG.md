@@ -2,7 +2,7 @@
 
 All notable changes to `system_one_dsl` (formerly `jev_dsl`) are documented in this file.
 
-## [0.2.0] - 2026-12-06
+## [1.0.0] - 2026-12-06
 
 ### Breaking Changes
 - **Migrated from `system_one_sdk` to `req_llm` (`~> 1.32`):**
